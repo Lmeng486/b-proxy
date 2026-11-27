@@ -6,3 +6,13 @@ dist/
 .DS_Store
 .env
 .env.*
+# Python 字节码与缓存（scripts/deploy.py 的编译产物不应入库）
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# 本地密钥文件，永不入库
+.secrets/
+*.key
+*.pem
