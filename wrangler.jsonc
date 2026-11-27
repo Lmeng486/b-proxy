@@ -1,0 +1,31 @@
+{
+  // b-proxy：Cloudflare Workers 版「B 站」
+  // 极简反向代理 + 密钥注入器。只透传，不存储。
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "b-proxy",
+  "main": "src/index.js",
+  "compatibility_date": "2025-11-01",
+
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+
+  // 可选：门禁串热轮换（不建 KV 也能跑，走 env.GATE_TOKEN）
+  // 1) npx wrangler kv namespace create GATE_KV
+  // 2) 把返回的 id 填到下面，去掉注释
+  // 3) 之后 POST /__admin/rotate 秒级换串，无需重新部署
+  // ,
+  // "kv_namespaces": [
+  //   { "binding": "GATE_KV", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }
+  // ]
+
+  // 可选：自定义域名（需域名 NS 已托管到 Cloudflare）
+  // ,
+  // "routes": [
+  //   { "pattern": "b.your-domain.com", "custom_domain": true }
+  // ]
+
+  // 免费版 Workers 出口 IP 为动态大段，无法固定。
+  // 若上游 A 站对来源 IP 做白名单，本方案直接失效，须退回 FastAPI + cloudflared。
+}

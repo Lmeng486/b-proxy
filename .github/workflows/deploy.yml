@@ -1,0 +1,43 @@
+name: Deploy b-proxy to Cloudflare Workers
+
+# 说明：这条路线需要在 GitHub 仓库 Secrets 里放 CLOUDFLARE_API_TOKEN。
+# 若不想让 GitHub 持有该凭据，请改用 Cloudflare 控制台的 Git 集成
+# （Workers & Pages -> Create -> Connect to Git），凭据由 Cloudflare 自己保管。
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'wrangler.jsonc'
+      - 'package.json'
+      - '.github/workflows/deploy.yml'
+
+concurrency:
+  group: deploy-b-proxy
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Deploy with Wrangler
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
+        env:
+          # UPSTREAM_BASE / UPSTREAM_KEY / GATE_TOKEN / ADMIN_TOKEN
+          # 用 `npx wrangler secret put NAME` 一次写好即长期有效，不要放进仓库
+          NODE_OPTIONS: '--max-old-space-size=1024'

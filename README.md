@@ -1,0 +1,297 @@
+# b-proxy
+
+极简反向代理 + 密钥注入器，跑在 Cloudflare Workers 上。
+
+它的全部职责只有一句话：**把朋友的请求转发给上游，并在转发时替你补上真实密钥。**
+
+```
+朋友客户端  →  b-proxy（本仓库）  →  上游 A 站
+   Base URL: https://b.你的域名/v1
+   API Key:  <GATE_TOKEN>
+                                  ↑ 真实 UPSTREAM_KEY 只存在这里
+```
+
+朋友看得见你的地址和门禁串，看不见上游端点和真密钥。密钥没有消失，只是从客户端转移到了服务端。
+
+**不做什么**：不存对话、不管理用户、不统计额度、不做模型映射。所以它只有两百多行，不需要数据库，不需要服务器，不需要开机保活。
+
+---
+
+## 一、特性
+
+| 能力 | 实现方式 |
+|---|---|
+| 流式透传 | `new Response(up.body, ...)` 直接把上游 body 挂出去，全程不 `await up.json()` |
+| 请求头清洗 | 丢弃 `host`、`content-length`、`authorization`、`accept-encoding`、全部 `cf-*` 与 `x-forwarded*` |
+| 响应头清洗 | 删除 `content-length`、`content-encoding`、`transfer-encoding`、`connection` |
+| 密钥注入 | `authorization: Bearer <UPSTREAM_KEY>` 与 `x-api-key: <UPSTREAM_KEY>` 双写，兼容 OpenAI 与 Anthropic 风格上游 |
+| 门禁三通道 | `Authorization: Bearer <GATE_TOKEN>`、`x-api-key`、`?token=` / `?key=` |
+| 恒定时比较 | 逐字节 XOR 累加，避免长度/前缀时序侧信道 |
+| 热轮换 | KV 里存 `gate_token` 即覆盖环境变量，`POST /__admin/rotate` 秒级生效，无需重新部署 |
+| 探针 | `GET /__ping` 不消耗上游额度，只报配置状态与门禁指纹 |
+| CORS | 全预检放行，浏览器端可直接调 |
+| 零存储 | 不写 D1、不写 KV（除非你启用轮换）、不落日志正文 |
+
+---
+
+## 二、部署前需要准备
+
+| 项目 | 说明 | 是否必需 |
+|---|---|---|
+| Cloudflare 账号 | 免费版足够（10 万请求/天） | 必需 |
+| 上游 A 站 base URL | 例如 `https://a.example.com/v1`，**末尾不带斜杠**，是否含 `/v1` 必须和上游文档一致 | 必需 |
+| 上游真实密钥 | `UPSTREAM_KEY` | 必需 |
+| GATE_TOKEN | 发给朋友的门禁串，≥32 位随机串 | 必需 |
+| ADMIN_TOKEN | 管理端点口令，另生成一个 | 建议 |
+| Cloudflare API Token | 需含 `Account: Workers Scripts:Edit`、`Account Settings:Read`；绑域名还需 `Zone: Workers Routes:Edit`、`Zone:Read` | 走 wrangler CLI 时必需 |
+| Cloudflare Account ID | 32 位十六进制 | 走 CLI 或 Actions 时必需 |
+| 自有域名 | NS 已托管到 Cloudflare；没有就只能用 `*.workers.dev` | 可选 |
+
+生成两个随机串（不要留在 shell 历史里）：
+
+```bash
+python3 -c "import secrets;print('GATE_TOKEN  =', secrets.token_urlsafe(32))"
+python3 -c "import secrets;print('ADMIN_TOKEN =', secrets.token_urlsafe(32))"
+```
+
+---
+
+## 三、路线选择（关键）
+
+Cloudflare Workers 的入口只有三种，没有第四种：
+
+| 入口 | 是否需要域名托管到 CF | 形态 |
+|---|---|---|
+| `b-proxy.<你的子域>.workers.dev` | 不需要 | 二级域名，最快但要接受 `workers.dev` 后缀 |
+| 自定义域名 `b.你的域名.com` | **需要** | 最干净，朋友看到的完全是你的域名 |
+| Workers 路由 `你的域名.com/b/*` | **需要** | 挂在已有站点路径下 |
+
+想彻底摆脱 `workers.dev`，唯一前提是有一个 NS 已指向 Cloudflare 的域名。判定：
+
+```bash
+nslookup -type=NS 你的域名.com 1.1.1.1
+# 返回 xxx.ns.cloudflare.com 即为已托管
+```
+
+另外必须确认一件事：**上游 A 站是否对来源 IP 做白名单。**
+免费版 Workers 的出口 IP 是 Cloudflare 动态大段，无法固定。若上游要白名单，本方案直接失效，请改用 FastAPI + cloudflared 走固定出口。
+
+---
+
+## 四、部署：控制台 Git 集成（推荐，凭据不落在 GitHub）
+
+这条路线让 Cloudflare 自己持有部署凭据，GitHub 只存代码，最干净。
+
+1. Cloudflare 控制台 → **Workers & Pages** → **Create** → **Workers** → **Connect to Git**
+2. 授权 GitHub，选择仓库 `Lmeng486/b-proxy`，分支 `main`
+3. 构建设置全部留空（无需 build command）
+4. **Deploy**
+5. 进入该 Worker → **Settings** → **Variables and Secrets**，逐个添加：
+
+| 名称 | 类型 | 值 |
+|---|---|---|
+| `UPSTREAM_BASE` | Secret（或 Text） | `https://a.example.com/v1` |
+| `UPSTREAM_KEY` | **Secret** | 上游真密钥 |
+| `GATE_TOKEN` | **Secret** | 发给朋友的门禁串 |
+| `ADMIN_TOKEN` | **Secret** | 管理口令 |
+
+6. 保存后自动重新部署一次，配置生效
+7. 记录分配的地址，形如 `https://b-proxy.<子域>.workers.dev`
+
+---
+
+## 五、部署：wrangler CLI（本地直推）
+
+```bash
+cd b-proxy
+npm install
+
+# 登录（浏览器授权）或改用环境变量 CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID
+npx wrangler login
+
+# 确认身份，记下 Account ID
+npx wrangler whoami
+
+# 写四个 secret，交互式粘贴，不进 shell 历史
+npx wrangler secret put UPSTREAM_BASE
+npx wrangler secret put UPSTREAM_KEY
+npx wrangler secret put GATE_TOKEN
+npx wrangler secret put ADMIN_TOKEN
+
+# 首次部署
+npx wrangler deploy
+```
+
+**非交互写法**（适合脚本，值从金库读，不回显）：
+
+```bash
+export CLOUDFLARE_API_TOKEN="$(cat /root/.secrets/cf_token)"
+export CLOUDFLARE_ACCOUNT_ID="<你的32位account_id>"
+
+printf '%s' "$(cat /root/.secrets/upstream_base)" | npx wrangler secret put UPSTREAM_BASE
+printf '%s' "$(cat /root/.secrets/upstream_key)"  | npx wrangler secret put UPSTREAM_KEY
+printf '%s' "$(cat /root/.secrets/gate_token)"    | npx wrangler secret put GATE_TOKEN
+printf '%s' "$(cat /root/.secrets/admin_token)"   | npx wrangler secret put ADMIN_TOKEN
+
+npx wrangler deploy
+```
+
+启用门禁串热轮换（可选）：
+
+```bash
+npx wrangler kv namespace create GATE_KV
+# 把输出的 id 填进 wrangler.jsonc 的 kv_namespaces，去掉注释
+npx wrangler deploy
+npx wrangler kv key put --binding=GATE_KV gate_token "$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')"
+```
+
+---
+
+## 六、绑定自定义域名并关掉 workers.dev
+
+控制台路线：Worker → **Settings** → **Domains & Routes** → **Add** → **Custom domain**，输入 `b.你的域名.com`，等证书签发（通常 1 分钟内）。
+
+CLI 路线：
+
+```bash
+npx wrangler custom-domain add b.你的域名.com
+```
+
+生效后，同一页面删除 `*.workers.dev` 那条路由，此后该 Worker 只能从你的域名进入。
+
+DNS 侧无需手动加记录，绑定自定义域名时 Cloudflare 会自动创建指向 Worker 的 CNAME。
+
+---
+
+## 七、验收：五条全过才算完
+
+```bash
+chmod +x verify.sh
+./verify.sh https://b.你的域名.com <GATE_TOKEN> <MODEL_ID>
+```
+
+| # | 检查项 | 期望 | 不过说明什么 |
+|---|---|---|---|
+| 1 | `GET /__ping` | `ok:true`、`upstream_configured:true`、`upstream_key_configured:true` | 缺 secret，回控制台补 |
+| 2 | 无门禁访问 `/v1/models` | `401` | 门禁分支被绕过，检查 `effectiveGate` |
+| 3 | 错误门禁 | `401` | 同上，或 KV 里残留旧值 |
+| 4 | 正确门禁 + `GET /v1/models` | `200` 且有 JSON | 上游 base 拼错、密钥错、上游 IP 白名单 |
+| 5 | `POST /v1/chat/completions` + `stream:true` | 逐行逐秒刷出 `data:` | **核心判据**，见下 |
+
+第 5 条的唯一判据是**时间戳是否分散**。行首前缀的秒数若几乎全挤在最后一秒，说明整条流被攒包后一次性吐出，问题必在以下三处之一：
+
+- 响应头残留 `content-length`（本仓库已删，若你改过代码需复查）
+- 响应头残留 `content-encoding: gzip` 而 body 已被解压（同上）
+- 中间层开了缓冲（Worker 前面又挂了 Nginx/反代/企业网关）
+
+手工单测：
+
+```bash
+curl -N -sS --max-time 180 \
+  -H "Authorization: Bearer <GATE_TOKEN>" \
+  -H 'content-type: application/json' \
+  -X POST "https://b.你的域名.com/v1/chat/completions" \
+  -d '{"model":"<MODEL_ID>","stream":true,"max_tokens":120,"messages":[{"role":"user","content":"从1数到30"}]}'
+```
+
+---
+
+## 八、给朋友的接入说明
+
+```
+Base URL : https://b.你的域名.com/v1
+API Key  : <GATE_TOKEN>
+Model    : <你在上游确认过的模型 ID>
+```
+
+OpenAI SDK：
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="https://b.你的域名.com/v1", api_key="<GATE_TOKEN>")
+for chunk in client.chat.completions.create(
+    model="<MODEL_ID>",
+    messages=[{"role": "user", "content": "你好"}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="", flush=True)
+```
+
+---
+
+## 九、门禁串轮换
+
+```bash
+curl -X POST "https://b.你的域名.com/__admin/rotate" \
+  -H "x-admin: <ADMIN_TOKEN>" \
+  -H 'content-type: application/json' \
+  -d "{\"gate_token\":\"$(python3 -c 'import secrets;print(secrets.token_urlsafe(32))')\"}"
+```
+
+返回 `{"ok":true,"rotated":true,"fingerprint":"xxxx***yy"}` 即生效，旧串立刻失效。
+前提是 KV 已绑定，否则返回 `kv_not_bound`。
+
+**为什么必须走 KV 而不是重新 deploy**：部署有缓存传播时间，KV 读取是强一致路径，泄露止损时差几十秒都可能被刷走额度。
+
+---
+
+## 十、错误码对照
+
+| 现象 | 成因 | 处置 |
+|---|---|---|
+| `1016` | Worker 路由无对应 zone | 路由 pattern 与已托管域名不一致 |
+| `1042` | Worker 到上游 fetch 失败 | 上游 base 写错、DNS、上游拒绝 Worker 出口 IP |
+| `1102` | CPU 超限 | 读了 `request.body` 或做了同步解析，回到纯流式 |
+| `524` | 上游首字节超过 100 秒 | 上游太慢，非本代理问题 |
+| `gate_denied` / `401` | Bearer 尾部带空格、大小写不符、KV 残留旧值 | 用 `?token=` 交叉验证 |
+| `server_not_configured` | secret 没写或写完没重新部署 | 补 secret 后 redeploy |
+| 流式攒包 | 残留 `content-length`/`content-encoding` 或中间层缓冲 | 见第七节 |
+
+排错顺序固定：先 `npx wrangler tail --format pretty` 看每次请求状态，再用 `curl` 直连上游验证密钥，两者都不通再查配置。
+
+---
+
+## 十一、泄露止损优先级
+
+| 泄露物 | 第一步 | 第二步 |
+|---|---|---|
+| `GATE_TOKEN` | `POST /__admin/rotate` 换 KV 值 | 通知朋友换串 |
+| `UPSTREAM_KEY` | **先去上游后台吊销旧 key** | `npx wrangler secret put UPSTREAM_KEY` 覆盖 |
+| Cloudflare API Token | 控制台 Roll 掉 | 查 Workers 列表有无陌生脚本 |
+
+上游密钥泄露的损失是真金白银的额度，优先级高于服务可用性，先吊销再补。
+
+---
+
+## 十二、配额
+
+| 项 | 免费版 |
+|---|---|
+| 请求数 | 100,000 / 天 |
+| CPU 时间 | 10 ms / 请求 |
+| 子请求 | 50 / 请求 |
+| KV 读 | 100,000 / 天 |
+| KV 写 | 1,000 / 天 |
+
+付费 $5/月起解除上述限制。纯透传不消耗多少 CPU，给小圈子朋友用免费额度远远够。
+
+---
+
+## 十三、与 One API 的差别
+
+| 能力 | b-proxy | One API |
+|---|---|---|
+| 多用户与额度 | 无 | 有 |
+| 多渠道负载均衡 | 无 | 有 |
+| 模型映射与重命名 | 无 | 有 |
+| 用量统计与计费 | 无 | 有 |
+| 部署复杂度 | 一个 Worker | 数据库 + 服务 |
+| 适用场景 | 几个朋友共用一条上游 | 对外运营 |
+
+只服务一个上游、只给几个朋友用，就停在这里，不要再往上叠。
+
+---
+
+## License
+
+MIT

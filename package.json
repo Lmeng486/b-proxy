@@ -1,0 +1,24 @@
+{
+  "name": "b-proxy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Minimal reverse proxy + secret injector on Cloudflare Workers. Streaming passthrough, zero storage.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "tail": "wrangler tail --format pretty",
+    "secret:upstream-base": "wrangler secret put UPSTREAM_BASE",
+    "secret:upstream-key": "wrangler secret put UPSTREAM_KEY",
+    "secret:gate": "wrangler secret put GATE_TOKEN",
+    "secret:admin": "wrangler secret put ADMIN_TOKEN"
+  },
+  "devDependencies": {
+    "wrangler": "^4.20.0"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}
