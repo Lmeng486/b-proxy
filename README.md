@@ -163,6 +163,7 @@ DNS 侧无需手动加记录，绑定自定义域名时 Cloudflare 会自动创�
 
 **若你手上没有域名、也不想买**：本节整段跳过即可。本网络下 `workers.dev` 被 SNI 级阻断（见 15.2 实测表），但 `pages.dev` 是通的——同一份 `src/index.js` 复制成 `dist_pages/_worker.js`，用 Pages 高级模式部署，零成本拿到 `https://<项目名>.pages.dev` 门牌，实测七项验收全过。完整步骤见 **15.5 第三条路：Cloudflare Pages 高级模式**，一条命令复现：`./scripts/deploy_pages.sh`。
 ---
+
 ## 七、验收：五条全过才算完
 
 ```bash
@@ -584,6 +585,25 @@ DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 wo
 | 请求体 `gate_token` 短于 16 字符 | `400 gate_token_too_short`（`min: 16`） |
 | 正确 `x-admin` + JSON，但 UA 是 `Python-urllib/3.x` 这类默认值 | `403 error code: 1010`——**这是 Cloudflare 的边缘拦截（浏览器完整性检查），不是本服务返回的**，换 `curl` 或任意常规 UA 即过 |
 
+> **排查第一项：路径写错会返回 `401` 而不是 `403`。**
+>
+> 管理路由只有一条：`path === '/__admin/rotate'`。**没有 `/__admin/gate/rotate` 这个路径。**
+> 带 `/gate` 的请求不匹配任何特殊分支，会直接穿到后面的**门禁分支**，
+> 于是拿到的是门禁失败的错误，看起来像「管理端鉴权异常」，其实是路径根本没进去。
+>
+> 请求头同样只认 `x-admin`（小写）。写成 `X-Admin-Token` 会被完全忽略，等效于不带口令。
+>
+> 实测对照（`lemeng-proxy.pages.dev`）：
+>
+> | 请求 | 结果 | 真实原因 |
+> |---|---|---|
+> | `POST /__admin/gate/rotate` + `X-Admin-Token: bad` | `401 unauthorized` | 路径不存在，落进门禁 |
+> | `POST /__admin/rotate` + `x-admin: bad` | `403 admin_denied` | 路径正确，口令错 |
+> | `POST /__admin/rotate` 无头 | `403 admin_denied` | 路径正确，口令空 |
+> | `GET /__admin/rotate` | `405 method_not_allowed` | 路径正确，方法错 |
+>
+> 结论：看到 `403 admin_denied` 是正常鉴权失败；看到 `401` 先去检查 URL 是否多写了一段。
+
 #### 15.5.6 与 Worker 版并存
 
 | 项 | Worker 版 | Pages 版 |
@@ -604,7 +624,52 @@ DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 wo
 - **多一个 CLI 依赖**：Worker 版可以纯 REST 部署（`scripts/deploy.py`），Pages 版必须装 wrangler。
 - **无 `wrangler.toml` 会报 WARNING**：提示缺 `pages_build_output_dir`，忽略即可，不影响部署结果。
 
+#### 15.5.8 GitHub Actions 流水线（`.github/workflows/deploy.yml`）
+
+仓库已带一条 Pages 部署流水线，触发条件是 `push` 到 `main` 或手动 `workflow_dispatch`。
+
+六个步骤及其条件：
+
+| # | 步骤 | 执行条件 | 作用 |
+|---|---|---|---|
+| 1 | Checkout | 总是 | 取代码 |
+| 2 | Setup Node | 总是 | 装 Node 20 |
+| 3 | Detect Cloudflare credentials | 总是 | 在 step 内探测 secrets，输出 `has=true/false` |
+| 4 | Build Pages artifact | `has == true` | 打包 `src/` 成 Pages 产物 |
+| 5 | Deploy with Wrangler | `has == true` | `cloudflare/wrangler-action@v3` 部署 |
+| 6 | Verify `/__ping` returns 200 | `has == true` | 循环 5 次探活，全失败才 `fail` |
+
+**为什么探测放在第 3 步，而不是 job 级 `if`**：GitHub 禁止在 job 级 `if` 里引用 `secrets` 上下文，
+只能先在 step 内求值写进 `$GITHUB_OUTPUT`，后续步骤再读 `steps.<id>.outputs`。这是平台结构约束，不是风格选择。
+
+**凭据缺失时流水线是绿的，不是红的**：第 3 步输出 `has=false`，打一条
+`::notice title=跳过部署::仓库未配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，本次不部署。`，
+第 4/5/6 步全部 `skipped`，job 结论 `success`。这样 fork 或无凭据环境不会长期红掉，
+避免把「红」训练成习惯、掩盖真正的部署失败。
+
+**第 6 步才是唯一可信的验收门**：Wrangler 返回 0 只说明 API 调用成功，不保证线上换成了新代码。
+必须回打 `https://<项目>.pages.dev/__ping` 拿到 `200` 且 `service: b-proxy`，才算部署成立。
+循环 5 次启用递增间隔，是因为 Pages 边缘生效有传播延迟（实测单次 1s～18s 抖动）。
+
+**首次实测**（run `46036601653`，2026-11-27T16:47:48Z，commit `a15f3b3`）：
+第 3 步 `success`、第 4/5/6 步 `skipped`、job `success`，日志中可见上述 notice 原文。
+此前两次（`46025768366`、`46024397100`）是旧版脚本，均 `failure`。
+
+**要让流水线真正接管部署**，只差两条仓库 secrets：
+
+| 名称 | 值来源 |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | 同 `/root/.secrets/cf_token` |
+| `CLOUDFLARE_ACCOUNT_ID` | `25b008689c97d19256f53338d68303eb` |
+
+添加位置：仓库 `Settings → Secrets and variables → Actions → New repository secret`，
+加完后跑一次 `workflow_dispatch`，第 4/5/6 步即会执行，末尾自动验 `/__ping`。
+
+注意：即便流水线通了，**线上现有的环境变量（`ADMIN_TOKEN`、`GATE_TOKEN`、`UPSTREAM_BASE`、`UPSTREAM_KEY`）
+仍然存在 Pages 项目设置里，不由仓库代码携带**——流水线只负责推代码，不负责配 env。
+
 ---
+
 ## 十六、与 One API 的差别
 
 | 能力 | b-proxy | One API |
