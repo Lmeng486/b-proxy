@@ -30,7 +30,8 @@
 | 热轮换 | KV 里存 `gate_token` 即覆盖环境变量，`POST /__admin/rotate` 秒级生效，无需重新部署 |
 | 探针 | `GET /__ping` 不消耗上游额度，只报配置状态与门禁指纹 |
 | CORS | 全预检放行，浏览器端可直接调 |
-| 零存储 | 不写 D1、不写 KV（除非你启用轮换）、不落日志正文 |
+| 浏览器配置台 | `GET /__setup` 打开网页填上游/密钥/门禁，写 KV 即时生效，无需重新部署 |
+| 零存储 | 默认不落任何数据；只有用配置台或轮换端点时才写 KV 的配置键 |
 
 ---
 
@@ -670,7 +671,86 @@ DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 wo
 
 ---
 
-## 十六、与 One API 的差别
+## 十六、浏览器配置台：自己填上游，不改代码
+
+部署上线后，打开门牌加 `/__setup`：
+
+```
+https://lemeng-proxy.pages.dev/__setup
+```
+
+页面分两步，先后顺序不能颠倒（第二步需要第一步的口令）：
+
+| 步骤 | 填什么 | 说明 |
+|---|---|---|
+| 第 1 步 · 验明身份 | `ADMIN_TOKEN` | 首次用部署时设置的那个；只存在浏览器 `sessionStorage`，关标签页即清 |
+| 第 2 步 · 填写上游 | `UPSTREAM_BASE` / `UPSTREAM_KEY` / `MODEL_ID` / `GATE_TOKEN` | 密钥与门禁串**留空＝不改** |
+
+点「保存」之后发生的四件事：
+
+1. 值写进 KV（`GATE_KV`）：`cfg.upstream_base`、`cfg.upstream_key`、`cfg.model_id`、`cfg.admin_token`、`gate_token`
+2. **立即生效，不需要重新部署**——`effectiveConfig()` 每次请求先读 KV，KV 有值就压过环境变量
+3. 响应里不带任何明文，只回指纹（首 4 位 + `***` + 末 2 位）
+4. 页面自动回读一次，把当前**实际生效**的配置摊开给你看
+
+### 16.1 页面里可以顺手改的三件事
+
+| 想改 | 怎么填 | 结果 |
+|---|---|---|
+| 换上游密钥 | `UPSTREAM_KEY` 填新的 | KV 压过 env，下一个请求就走新密钥 |
+| 换门禁串 | `GATE_TOKEN` 填 ≥16 位 | 朋友的旧串立刻 401，把新串发给他们 |
+| 换管理口令 | `ADMIN_TOKEN` 填 ≥16 位 | 旧口令立刻 403，从此只有你知道 |
+
+改完管理口令这一步之后，**新口令只存在 KV 里，部署脚本、GitHub 仓库、我这边的记录里都没有**——这是设计目标：交付完成后配置权在你手上。
+
+### 16.2 配置 API（不想开页面就直接 curl）
+
+| 方法 | 路径 | 头 | 作用 |
+|---|---|---|---|
+| `GET` | `/__api/config` | `x-admin: <ADMIN_TOKEN>` | 读当前配置（已脱敏） |
+| `POST` | `/__api/config` | `x-admin: <ADMIN_TOKEN>` + JSON | 写配置 |
+| `POST` | `/__api/test` | `x-admin: <ADMIN_TOKEN>` | 向上游打一次 `/models`，报耗时与返回样本 |
+
+```bash
+curl -sS -H "x-admin: $ADMIN_TOKEN" https://lemeng-proxy.pages.dev/__api/config | python3 -m json.tool
+```
+
+```bash
+curl -sS -X POST https://lemeng-proxy.pages.dev/__api/config \
+  -H "x-admin: $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"upstream_base":"https://a.example.com/v1","upstream_key":"sk-xxxx","model_id":"gpt-4o-mini"}'
+```
+
+### 16.3 写入校验：错一项就整单退回，不会半截生效
+
+| 错误码 | 触发条件 |
+|---|---|
+| `bad_json` | body 不是合法 JSON |
+| `bad_upstream_base` | 不以 `http://` / `https://` 开头，或 URL 解析不出 host |
+| `self_loop` | 上游指向本服务自身（防自指死循环） |
+| `bad_upstream_key` | 长度 < 8 或含空白字符 |
+| `bad_model_id` | 长度 > 128 |
+| `gate_token_too_short` | 门禁串 < 16 位或含空白 |
+| `admin_token_too_short` | 管理口令 < 16 位或含空白 |
+| `nothing_to_save` | 一个字段都没传 |
+| `kv_write_failed` | 写 KV 时 Cloudflare 报错 |
+| `kv_not_bound` | 项目没绑 KV，配置台无法持久化（此时只能改环境变量） |
+
+全部校验通过才开始写，因此不存在「base 写进去了、key 没写」的半截状态。
+
+### 16.4 必须知道的边界
+
+| 事实 | 影响 | 应对 |
+|---|---|---|
+| 上游密钥以明文存进 Cloudflare KV | KV 在 CF 侧是静态加密，但**具备账号权限的人在控制台能看到明文**，级别低于 Workers Secrets | 想更严：key 不走配置台，改用 `wrangler secret put UPSTREAM_KEY`，页面只改 base / model / gate |
+| `/__setup` 页面本身公开可访问 | 任何人打开都是空表单，**页面文本里不含门禁、密钥、口令** | 无需隐藏，安全性全部由 `x-admin` 鉴权承担 |
+| 管理口令存 `sessionStorage` | 关标签页即清，不落磁盘 | 每次打开重输一次 |
+| 门禁比较用恒定时算法 | 编辑距离侧信道已抹掉 | 别把 `timingSafeEqual` 改回 `===` |
+| 配置台的写操作没有独立审计日志 | 谁改过无法回溯 | 自己记一下改动时间，或开 `wrangler tail` 现场看 |
+
+---
+
+## 十七、与 One API 的差别
 
 | 能力 | b-proxy | One API |
 |---|---|---|
