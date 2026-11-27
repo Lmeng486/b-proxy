@@ -554,8 +554,18 @@ DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 wo
 | 5 | 流式 `POST /v1/chat/completions`（`stream:true`） | `500` 而非 `401`——门禁对 POST/流式同样生效 |
 | 6 | 管理端点 `x-admin: nope` | `403 admin_denied` |
 | 7 | `OPTIONS` 预检 | `204`，`access-control-allow-origin: *`、`allow-headers: authorization, content-type, x-requested-with, anthropic-version, x-api-key` |
-
+| 8 | `POST /__admin/rotate` 正确 `x-admin` + `{"gate_token":"<现有串>"}` | `200 {"ok":true,"rotated":true,"fingerprint":"uQKj***BI"}`，**KV 真实写入成功**（幂等，指纹不变） |
 稳定性：连续 5 轮 `/__ping` 全 `200`，耗时依次 `1.59s / 1.02s / 6.15s / 18.28s / 6.56s`——全部成功但抖动极大，**单次延迟不可作为可用性判据**。
+
+管理端点的调用条件（缺一条即失败，错误码各不相同）：
+
+| 缺失项 | 返回 |
+|---|---|
+| 无 `x-admin` 或口令错 | `403 admin_denied` |
+| 有正确 `x-admin` 但请求体不是 JSON | `400 bad_json` |
+| 有正确 `x-admin` 但请求方法不是 `POST` | `405 method_not_allowed` |
+| 请求体 `gate_token` 短于 16 字符 | `400 gate_token_too_short`（`min: 16`） |
+| 正确 `x-admin` + JSON，但 UA 是 `Python-urllib/3.x` 这类默认值 | `403 error code: 1010`——**这是 Cloudflare 的边缘拦截（浏览器完整性检查），不是本服务返回的**，换 `curl` 或任意常规 UA 即过 |
 
 #### 15.5.6 与 Worker 版并存
 
