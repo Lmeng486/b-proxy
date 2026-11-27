@@ -277,7 +277,94 @@ curl -X POST "https://b.你的域名.com/__admin/rotate" \
 
 ---
 
-## 十三、与 One API 的差别
+## 十三、实测记录：请求头到底被改了哪些
+
+结论先给：**上游只能看到 Cloudflare 边缘追加的自家标记，看不到任何客户端可伪造的身份头。**
+
+做法是另起一个探针实例（`b-proxy-probe`，上游 `https://httpbin.org`，`UPSTREAM_KEY` 填哨兵值 `K_SENTINEL_PROBE_9f3a1c`），请求 `/anything` 让 httpbin 回显它收到的全部请求头。
+
+上游实际收到 11 个头：
+
+| 头 | 值 | 判读 |
+|---|---|---|
+| `Authorization` | `Bearer K_SENTINEL_PROBE_9f3a1c` | 已被替换为真密钥，客户端门禁串彻底消失 |
+| `X-Api-Key` | `K_SENTINEL_PROBE_9f3a1c` | 双写生效，兼容 Anthropic 风格 |
+| `Host` | `httpbin.org` | `fetch` 按目标域自动设置，正确 |
+| `Accept` | 客户端原值 | 正常透传 |
+| `User-Agent` | 客户端原值 | 正常透传 |
+| `Accept-Encoding` | `gzip, br` | **边缘自动追加**，非客户端穿透 |
+| `Cf-Ray` / `Cf-Visitor` / `Cf-Worker` / `Cdn-Loop` / `Cf-Ew-Via` | 边缘生成 | **边缘自动追加**，Worker 代码无法移除 |
+
+被剥离干净的头（回显全为 `None`）：`Content-Length`、`Cf-Connecting-Ip`、`Cf-Ipcountry`、`X-Forwarded-For`、`X-Real-Ip`。
+
+**验收时必须区分两类现象**：`cf-*` 系列不是「清洗失败」，而是 Cloudflare 在 Worker 出站时必然追加的平台标记，任何 Worker 代码都删不掉。这不影响「客户端拿不到真密钥」这一核心目标。之所以专门写进文档，是因为后续任何人跑一遍探针都会看到它们，不注明就会被误判为代码有 bug。
+
+同一轮实测确认的门禁行为：
+
+| 请求 | 结果 |
+|---|---|
+| `GET /v1/models` 无门禁 | `401` + `format` 提示 |
+| `GET /v1/models` 错门禁 | `401` |
+| `GET /v1/models` 正确门禁 | 穿透到上游（占位域名时是 `530 / 1016`） |
+| `POST /__admin/rotate` 错口令 | `403 admin_denied` |
+| `?token=<正确串>` | 与 Bearer 通道等效 |
+
+`/__ping` 返回 `gate_source: "kv-or-env"` 即证明 KV 优先级路径生效，而不是回落到环境变量。
+
+---
+
+## 十四、本次部署实例（真实参数）
+
+| 项 | 值 |
+|---|---|
+| Worker 名 | `b-proxy` |
+| Account ID | `25b008689c97d19256f53338d68303eb` |
+| KV namespace | `bproxy_gate` / `0daa3c2658ae4b99baf9e4bed0c93458` |
+| workers.dev 子域 | `lemeng486` |
+| 端点 | `https://b-proxy.lemeng486.workers.dev` |
+| 绑定 | `UPSTREAM_BASE`(text)、`UPSTREAM_KEY`(secret)、`GATE_TOKEN`(secret)、`ADMIN_TOKEN`(secret)、`GATE_KV`(kv) |
+
+本地金库路径（`chmod 600`，放 proot 内而非 `/sdcard`）：
+
+```
+/root/.secrets/cf_token              Cloudflare API Token
+/root/.secrets/bproxy_gate_token     发给朋友的门禁串
+/root/.secrets/bproxy_admin_token    管理端点口令
+```
+
+**部署不走 wrangler**。本环境 npm registry 单次请求约 20 秒，装包不可控，改用 `PUT /accounts/{id}/workers/scripts/{name}` 的 multipart 直传（`/root/deploy_bproxy.py`，无第三方依赖）：
+
+```bash
+# 首次或更新部署
+UPSTREAM_BASE='https://a.example.com/v1' \
+UPSTREAM_KEY='<上游真密钥>' \
+python3 /root/deploy_bproxy.py
+```
+
+脚本读金库里的 token 与 KV id，重部署即更新，不需要 `npm install`。这条路子适合任何只有 REST 可用、装不了 CLI 的环境。
+
+---
+
+## 十五、尚未解决：自定义域名
+
+本账号 `GET /zones` 返回 `zone_count: 0`，即没有任何域名 NS 托管在 Cloudflare。因此在补进一个域名之前：
+
+- `*.workers.dev` 是唯一可用入口，无法关闭
+- `routes`、`custom_domain` 两条路都无法配置
+- 强行给未托管域名挂路由，症状就是 `1016`
+
+要摆脱 `workers.dev` 后缀，动作顺序固定：
+
+1. 准备一个域名（任何注册商都行）
+2. 在 Cloudflare 添加站点，拿两个 NS 地址
+3. 到注册商把 NS 改成 Cloudflare 给的那两个，等生效（几分钟到 24 小时）
+4. `nslookup -type=NS 你的域名.com 1.1.1.1` 返回 `*.ns.cloudflare.com` 才算托管成功
+5. 再执行 `npx wrangler custom-domain add b.你的域名.com`，或控制台 Add Custom Domain
+6. 生效后删掉 workers.dev 路由
+
+---
+
+## 十六、与 One API 的差别
 
 | 能力 | b-proxy | One API |
 |---|---|---|

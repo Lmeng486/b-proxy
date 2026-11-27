@@ -11,14 +11,13 @@
     "head_sampling_rate": 1
   }
 
-  // 可选：门禁串热轮换（不建 KV 也能跑，走 env.GATE_TOKEN）
-  // 1) npx wrangler kv namespace create GATE_KV
-  // 2) 把返回的 id 填到下面，去掉注释
-  // 3) 之后 POST /__admin/rotate 秒级换串，无需重新部署
-  // ,
-  // "kv_namespaces": [
-  //   { "binding": "GATE_KV", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }
-  // ]
+  // 门禁串热轮换：KV 存在则优先读 gate_token，POST /__admin/rotate 秒级换串
+  // 建设方式：npx wrangler kv namespace create GATE_KV，把返回 id 填到下面
+  // 本仓库实例已绑定：bproxy_gate / 0daa3c2658ae4b99baf9e4bed0c93458
+  ,
+  "kv_namespaces": [
+    { "binding": "GATE_KV", "id": "0daa3c2658ae4b99baf9e4bed0c93458" }
+  ]
 
   // 可选：自定义域名（需域名 NS 已托管到 Cloudflare）
   // ,
