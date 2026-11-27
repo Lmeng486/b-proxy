@@ -360,22 +360,73 @@ python3 scripts/deploy.py
 
 ---
 
-## 十五、尚未解决：自定义域名
+## 十五、域名问题：两条路已被实测否证
 
-本账号 `GET /zones` 返回 `zone_count: 0`，即没有任何域名 NS 托管在 Cloudflare。因此在补进一个域名之前：
+### 15.1 `xxx.github.io`——不可行（已实验）
 
-- `*.workers.dev` 是唯一可用入口，无法关闭
-- `routes`、`custom_domain` 两条路都无法配置
-- 强行给未托管域名挂路由，症状就是 `1016`
+`github.io` 的权威 NS 在 AWS Route53（`ns-692.awsdns-22.org` 等），归 GitHub。用户对 `github.io` 后缀无 NS 委派权：
 
-要摆脱 `workers.dev` 后缀，动作顺序固定：
+| 步骤 | 结果 | 真实含义 |
+|---|---|---|
+| `POST /zones {"name":"lemeng486.github.io"}` | `success: true` | 仅表示请求被受理 |
+| `GET /zones?name=...` | `status: pending`、`activated_on: null` | **永不激活**，无 NS 委派 |
+| `PUT .../workers/domains` 绑 `proxy.lemeng486.github.io` | `success: true` | 只做登记，DNS 不指向 CF |
+| 等待 30 秒复查 | 仍 `pending` | 确认无法激活 |
+| 真实解析 | `2606:50c0:8002::153`（GitHub Pages） | 与 CF 边缘无关 |
+| `curl https://proxy.lemeng486.github.io/__ping` | `SSL: no alternative certificate subject name matches host name`、`HTTP 000` | 第二重死因：证书只盖两级 |
 
-1. 准备一个域名（任何注册商都行）
-2. 在 Cloudflare 添加站点，拿两个 NS 地址
-3. 到注册商把 NS 改成 Cloudflare 给的那两个，等生效（几分钟到 24 小时）
-4. `nslookup -type=NS 你的域名.com 1.1.1.1` 返回 `*.ns.cloudflare.com` 才算托管成功
-5. 再执行 `npx wrangler custom-domain add b.你的域名.com`，或控制台 Add Custom Domain
-6. 生效后删掉 workers.dev 路由
+结论：`success: true` 不是可用性判据，`status` 与真实解析才是。实验残留已全部删除（zone / custom domain 均归零）。
+
+### 15.2 `*.workers.dev`——在本网络被 SNI 阻断（已实验）
+
+比 DNS 污染更严重的一层：**同一 Cloudflare 边缘 IP，换 SNI 字符串就能决定通不通**。
+
+| SNI | 同一 IP（`172.66.47.119` / `104.16.132.229`）结果 |
+|---|---|
+| `npmjs.com`、`mcp.so`、`pages.dev`、`www.cloudflare.com`、`cloudflare.com` | 全部 TLS 握手成功 |
+| `workers.dev`、`lemeng486.workers.dev`、`b-proxy.lemeng486.workers.dev` | **5/5 轮 `ConnectionResetError`** |
+
+补充证据：
+
+- `b-proxy.lemeng486.workers.dev` 在本机解析到 `108.160.166.61`、`128.242.245.157`、IPv6 `2a03:2880:f136:83:face:b00c:0:25de` —— 全是 Meta 段（`face:b00c` 为 Meta 标志），即 DNS 被污染；
+- 用 `--resolve` 强行指定真实 CF 边缘 IP 后，DNS 环节绕过了，但 TCP+TLS 仍被 `Connection reset by peer` 切断；
+- 同一 IP 上 `npmjs.com`、`mcp.so` 握手正常，**排除 IP 段封锁**，锁定为 `*.workers.dev` 后缀级 SNI 黑名单；
+- 明文 80 端口可通，返回 `HTTP 403 / error code 1034`（CF 侧报“域名未托管”，与 TLS 层阻断独立）。
+
+影响：本机（及同网环境）访问自家 Worker 必须走自定义域名，`workers.dev` 这条默认入口不可用作验收基准。朋友若在空白网络则可能正常，但不能赌。
+
+### 15.3 可用的路线（唯一前提：根域 NS 可改）
+
+| 方案 | NS 能否改 | 实测可达性 | 周期 |
+|---|---|---|---|
+| 买 `.top` / `.xyz` / `.icu` 首年促销（几元～十几元） | 能 | 最佳 | 即时 |
+| `dpdns.org` 免费子域（DigitalPlat） | 能（面板改 NS） | 根域本身在本机超时，但子域交给 CF 后走 CF 边缘不受影响 | 几分钟 |
+| `eu.org` 免费域 | 能（申请时自填 NS） | 可达 | 人工审核数天～数周 |
+| `is-a.dev`、`js.org` | **不能**，只给 CNAME/TXT | — | 直接排除 |
+| `github.io` | **不能** | — | 已否证 |
+
+落地动作顺序固定：
+
+1. 拿到域名（或子域）的控制权
+2. Cloudflare 加站点，拿指派的两台 `*.ns.cloudflare.com`
+3. 到注册商/服务面板把 NS 改成这两台
+4. `nslookup -type=NS 你的域名 1.1.1.1` 返回 `*.ns.cloudflare.com` 才算托管成功，此时 `GET /zones` 里该项 `status` 才会变 `active`
+5. `PUT /accounts/{aid}/workers/domains` 绑 `b.你的域名` 到 `b-proxy`，或用 `wrangler custom-domain add`
+6. 生效后用 `curl --resolve` 或真实解析复验 `/__ping`
+
+### 15.4 验收命令必须绕开本机 DNS
+
+因为 `workers.dev` 被污染，所有在线复验都要指定真实边缘 IP：
+
+```bash
+# 先取一个通的 CF 边缘 IP（cloudflare.com / npmjs.com 的解析结果即可）
+IP=$(getent ahostsv4 cloudflare.com | awk 'NR==1{print $1}')
+curl -sS --resolve "b-proxy.lemeng486.workers.dev:443:$IP" \
+     -H "x-gate-token: $(cat /root/.secrets/bproxy_gate_token)" \
+     https://b-proxy.lemeng486.workers.dev/__ping
+```
+
+但注意：即便 DNS 绕过，SNI 仍会被重置，所以 `workers.dev` 在本网络下**无法作为验收入口**。验收改用 CF API 视角（`GET /accounts/{aid}/workers/scripts/b-proxy` 看 `modified_on`）+ 自建域名。
 
 ---
 
