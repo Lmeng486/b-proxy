@@ -332,16 +332,31 @@ curl -X POST "https://b.你的域名.com/__admin/rotate" \
 /root/.secrets/bproxy_admin_token    管理端点口令
 ```
 
-**部署不走 wrangler**。本环境 npm registry 单次请求约 20 秒，装包不可控，改用 `PUT /accounts/{id}/workers/scripts/{name}` 的 multipart 直传（`/root/deploy_bproxy.py`，无第三方依赖）：
+**部署不走 wrangler**。本环境 npm registry 单次请求约 20 秒，装包不可控，改用 `PUT /accounts/{id}/workers/scripts/{name}` 的 multipart 直传（仓库内 `scripts/deploy.py`，纯标准库无第三方依赖）：
 
 ```bash
-# 首次或更新部署
+# 首次或更新部署（凭据从金库文件读，不进 shell 历史、不回显）
+CF_ACCOUNT_ID='25b008689c97d19256f53338d68303eb' \
+CF_API_TOKEN_FILE=/root/.secrets/cf_token \
+GATE_KV_ID='0daa3c2658ae4b99baf9e4bed0c93458' \
 UPSTREAM_BASE='https://a.example.com/v1' \
-UPSTREAM_KEY='<上游真密钥>' \
-python3 /root/deploy_bproxy.py
+UPSTREAM_KEY_FILE=/root/.secrets/upstream_key \
+GATE_TOKEN_FILE=/root/.secrets/bproxy_gate_token \
+ADMIN_TOKEN_FILE=/root/.secrets/bproxy_admin_token \
+python3 scripts/deploy.py
 ```
 
-脚本读金库里的 token 与 KV id，重部署即更新，不需要 `npm install`。这条路子适合任何只有 REST 可用、装不了 CLI 的环境。
+脚本行为约定：
+
+| 项 | 说明 |
+|---|---|
+| 必填 | `CF_ACCOUNT_ID`、`CF_API_TOKEN`（缺任一直接 `exit 2` 并列出缺失项） |
+| 可选 | `GATE_KV_ID`、`CF_SCRIPT`(默认 `b-proxy`)、`CF_CODE`(默认 `ROOT/src/index.js`)、`CF_COMPAT_DATE`(默认 `2025-11-01`)、`UPSTREAM_BASE`/`UPSTREAM_KEY`/`GATE_TOKEN`/`ADMIN_TOKEN` |
+| 读值方式 | 任一变量都支持同名 `*_FILE` 变体，**密钥优先走 `*_FILE`**，值不落 shell 历史 |
+| 子域开关 | `ENABLE_SUBDOMAIN=1`（默认）部署完自动 `POST /subdomain {"enabled":true}`；设 `0` 则跳过 |
+| 输出纪律 | 只打印 `HTTP`/`success`/`id`/`etag`/`created_on`/`modified_on` 与绑定名，**绝不打印任何密钥明文** |
+
+脚本用 `__file__` 推导仓库根目录，换机器克隆下来即可直接跑，不需要 `npm install`、不需要 wrangler。这条路子适合任何只有 REST 可用、装不了 CLI 的环境。
 
 ---
 
