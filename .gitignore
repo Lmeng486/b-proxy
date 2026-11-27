@@ -16,3 +16,7 @@ __pycache__/
 .secrets/
 *.key
 *.pem
+
+# Pages 高级模式部署产物（由 scripts/deploy_pages.sh 生成，不入库）
+dist_pages/
+.wrangler_cli/

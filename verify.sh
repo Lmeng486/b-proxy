@@ -3,6 +3,8 @@
 # 用法：
 #   ./verify.sh https://b.your-domain.com <GATE_TOKEN>
 #   ./verify.sh https://b.your-domain.com <GATE_TOKEN> <MODEL_ID>
+# Pages 高级模式（15.5）门牌同样可传，无需改任何逻辑：
+#   ./verify.sh https://lemeng-proxy.pages.dev <GATE_TOKEN> <MODEL_ID>
 set -u
 
 BASE="${1:-}"

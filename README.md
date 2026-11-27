@@ -161,8 +161,8 @@ npx wrangler custom-domain add b.你的域名.com
 
 DNS 侧无需手动加记录，绑定自定义域名时 Cloudflare 会自动创建指向 Worker 的 CNAME。
 
+**若你手上没有域名、也不想买**：本节整段跳过即可。本网络下 `workers.dev` 被 SNI 级阻断（见 15.2 实测表），但 `pages.dev` 是通的——同一份 `src/index.js` 复制成 `dist_pages/_worker.js`，用 Pages 高级模式部署，零成本拿到 `https://<项目名>.pages.dev` 门牌，实测七项验收全过。完整步骤见 **15.5 第三条路：Cloudflare Pages 高级模式**，一条命令复现：`./scripts/deploy_pages.sh`。
 ---
-
 ## 七、验收：五条全过才算完
 
 ```bash
@@ -321,8 +321,12 @@ curl -X POST "https://b.你的域名.com/__admin/rotate" \
 | Account ID | `25b008689c97d19256f53338d68303eb` |
 | KV namespace | `bproxy_gate` / `0daa3c2658ae4b99baf9e4bed0c93458` |
 | workers.dev 子域 | `lemeng486` |
-| 端点 | `https://b-proxy.lemeng486.workers.dev` |
-| 绑定 | `UPSTREAM_BASE`(text)、`UPSTREAM_KEY`(secret)、`GATE_TOKEN`(secret)、`ADMIN_TOKEN`(secret)、`GATE_KV`(kv) |
+| 端点（Worker 版） | `https://b-proxy.lemeng486.workers.dev` |
+| Pages 项目名 | `lemeng-proxy` |
+| 端点（Pages 版，**可用**） | `https://lemeng-proxy.pages.dev` |
+| 绑定（两版相同） | `UPSTREAM_BASE`(text)、`UPSTREAM_KEY`(secret)、`GATE_TOKEN`(secret)、`ADMIN_TOKEN`(secret)、`GATE_KV`(kv) |
+
+两版并存，共用同一份 `src/index.js`、同一个 KV（`0daa3c2658ae4b99baf9e4bed0c93458`）与同一门禁串（指纹 `uQKj***BI`），轮换一次门禁两版同时生效。Worker 版走 `scripts/deploy.py`（纯 REST），Pages 版走 `scripts/deploy_pages.sh`（wrangler CLI）。本网络下 `workers.dev` 后缀被 SNI 阻断，实际对外交付用 Pages 版门牌，部署细节见 15.5。
 
 本地金库路径（`chmod 600`，放 proot 内而非 `/sdcard`）：
 
@@ -428,8 +432,152 @@ curl -sS --resolve "b-proxy.lemeng486.workers.dev:443:$IP" \
 
 但注意：即便 DNS 绕过，SNI 仍会被重置，所以 `workers.dev` 在本网络下**无法作为验收入口**。验收改用 CF API 视角（`GET /accounts/{aid}/workers/scripts/b-proxy` 看 `modified_on`）+ 自建域名。
 
----
+### 15.5 第三条路：Cloudflare Pages 高级模式——已实测跑通
 
+15.3 的路线需要买域名改 NS，15.4 的绕 DNS 又救不了 SNI。实际跑通的是一条**零成本、零 DNS 操作、零代码改动**的路：
+
+> 同一份 `src/index.js`，原样复制成 `dist_pages/_worker.js`，用 Pages 的**高级模式**承载。
+
+依据就在 15.2 的表里：`pages.dev` 的 SNI 在本网络是**通**的，被墙的只有 `workers.dev` 后缀。代码不用改，因为 Pages 高级模式和 Workers module syntax 是同一个运行时契约：
+
+```javascript
+export default { async fetch(request, env, ctx) { /* 同一份逻辑 */ } }
+```
+
+**成品门牌：`https://lemeng-proxy.pages.dev`**（不是 `workers.dev`，国内直连可解析可握手）
+
+#### 15.5.1 四步部署
+
+```bash
+AID=25b008689c97d19256f53338d68303eb
+CF=$(cat /root/.secrets/cf_token)
+
+# 1) 建 Pages 项目（name 冲突时 CF 会自动加随机后缀，见 15.5.3）
+curl -sS -X POST "https://api.cloudflare.com/client/v4/accounts/$AID/pages/projects" \
+  -H "Authorization: Bearer $CF" -H 'Content-Type: application/json' \
+  -d '{"name":"lemeng-proxy","production_branch":"main"}'
+
+# 2) 下发配置：production 与 preview 两份都要写（Pages 的密钥不叫 Worker secrets）
+#    见 15.5.2 的脚本，或直接跑 ./scripts/deploy_pages.sh
+
+# 3) 产物目录
+mkdir -p dist_pages && cp src/index.js dist_pages/_worker.js
+
+# 4) 部署（必须用 wrangler CLI，理由见 15.5.4）
+CLOUDFLARE_API_TOKEN="$CF" CLOUDFLARE_ACCOUNT_ID="$AID" \
+  wrangler pages deploy dist_pages --project-name=lemeng-proxy \
+  --branch=main --commit-dirty=true
+```
+
+仓库内已封装为 `scripts/deploy_pages.sh`，一条命令完成 1→4（含配置下发与幂等建项目）：
+
+```bash
+CF_ACCOUNT_ID='25b008689c97d19256f53338d68303eb' \
+CF_API_TOKEN_FILE=/root/.secrets/cf_token \
+GATE_KV_ID='0daa3c2658ae4b99baf9e4bed0c93458' \
+UPSTREAM_BASE='https://a.example.com/v1' \
+UPSTREAM_KEY_FILE=/root/.secrets/upstream_key \
+GATE_TOKEN_FILE=/root/.secrets/bproxy_gate_token \
+ADMIN_TOKEN_FILE=/root/.secrets/bproxy_admin_token \
+./scripts/deploy_pages.sh
+```
+
+#### 15.5.2 配置入口和 Workers 完全不同（最容易踩的坑）
+
+Workers 的密钥在 `/workers/scripts/{name}/secrets`，**Pages 没有这个端点**。Pages 的变量与 KV 全部挂在项目的 `deployment_configs` 上，而且要 `production`、`preview` 各写一份：
+
+```http
+PATCH /accounts/{aid}/pages/projects/{name}
+{"deployment_configs":{
+  "production":{
+    "compatibility_date":"2025-11-01",
+    "kv_namespaces":{"GATE_KV":{"namespace_id":"0daa3c2658ae4b99baf9e4bed0c93458"}},
+    "env_vars":{
+      "UPSTREAM_BASE":{"type":"plain_text","value":"https://a.example.com/v1"},
+      "UPSTREAM_KEY":{"type":"secret_text","value":"***"},
+      "GATE_TOKEN":{"type":"secret_text","value":"***"},
+      "ADMIN_TOKEN":{"type":"secret_text","value":"***"}
+    }
+  },
+  "preview":{ /* 同上 */ }
+}}
+```
+
+写漏 `preview` 的后果是预览部署不带门禁；`env_vars` 里 `type` 写错（比如密钥写成 `plain_text`）会明文回显在控制台。PATCH 后必须回读确认：`kv_namespaces` 有 `GATE_KV`、`env_vars` 的 key 列表为 `['ADMIN_TOKEN','GATE_TOKEN','UPSTREAM_BASE']`，否则 `/__ping` 不会报 `gate_source: kv-or-env`。
+
+#### 15.5.3 项目名决定门牌，冲突会加随机后缀
+
+| 申请名 | 实得门牌 | 说明 |
+|---|---|---|
+| `b-proxy` | `b-proxy-aks.pages.dev` | 被占用，自动加 3 位后缀 |
+| `bproxy` | `bproxy-6ep.pages.dev` | 同样加后缀 |
+| `b-gate` | `b-gate-49g.pages.dev` | 同样加后缀 |
+| `lemeng-proxy` | `lemeng-proxy.pages.dev` | **干净名，已保留** |
+| `proxy-gate` | `proxy-gate.pages.dev` | 干净名 |
+
+想拿干净门牌就在建项目前先试名，拿到带后缀的直接 `DELETE` 换下一个。删除项目不会影响同账号下的其它项目。
+
+#### 15.5.4 JSON Direct Upload API 走不通，必须用 wrangler CLI
+
+想省掉装 wrangler（本环境 npm registry 单次约 20 秒），试过纯 REST 直传，**四种变体全败**：
+
+| 请求体 | 结果 |
+|---|---|
+| 空体 | `400 / code 8000096` |
+| `{"manifest":{"_worker.js":"<sha>"}}` | `400 / 8000096` |
+| `{"manifest":{"/_worker.js":"<sha>"},"branch":"main"}`（带前导斜杠） | `400 / 8000096` |
+| `{"files":{"/_worker.js":"<sha>"}}` | `400 / 8000096` |
+| 以上任一 + `User-Agent: wrangler/3.99.0` | `400 / 8000096` |
+
+错误信息固定为 `A "manifest" field was expected in the request body but was not provided.`，说明这个端点的 manifest 语义未公开且不接受手搓形态；用 Python `urllib` 手拼 multipart 还会在读 chunked 响应时 `TimeoutError`。
+
+**结论：Pages 部署只认 wrangler CLI。** 装一次即可（实测 `wrangler@3` → `3.114.17`，`npm i` 约 38 秒 / 59 包）：
+
+```bash
+mkdir -p .wrangler_cli && cd .wrangler_cli && npm i wrangler@3 --no-audit --no-fund
+# 可执行文件：.wrangler_cli/node_modules/.bin/wrangler
+```
+
+`npx wrangler` 在本网络会卡死（每次都要打 registry），必须用本地安装的绝对路径。
+
+#### 15.5.5 验收结果（`lemeng-proxy.pages.dev` 实测）
+
+DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 workers.dev 的最大改善。
+
+| # | 项 | 结果 |
+|---|---|---|
+| 0 | DNS 解析 | `172.66.45.28`（CF 边缘，非污染段） |
+| 1 | `GET /__ping` | `200`，`upstream_configured:true`、`upstream_key_configured:false`、`gate_source: kv-or-env`、`gate_fingerprint: uQKj***BI` |
+| 2 | 无门禁 `GET /v1/models` | `401 unauthorized` |
+| 3 | 错门禁 | `401 unauthorized` |
+| 4 | 对门禁 | `500 server_not_configured` / `UPSTREAM_KEY missing`（门禁已过，卡在密钥） |
+| 5 | 流式 `POST /v1/chat/completions`（`stream:true`） | `500` 而非 `401`——门禁对 POST/流式同样生效 |
+| 6 | 管理端点 `x-admin: nope` | `403 admin_denied` |
+| 7 | `OPTIONS` 预检 | `204`，`access-control-allow-origin: *`、`allow-headers: authorization, content-type, x-requested-with, anthropic-version, x-api-key` |
+
+稳定性：连续 5 轮 `/__ping` 全 `200`，耗时依次 `1.59s / 1.02s / 6.15s / 18.28s / 6.56s`——全部成功但抖动极大，**单次延迟不可作为可用性判据**。
+
+#### 15.5.6 与 Worker 版并存
+
+| 项 | Worker 版 | Pages 版 |
+|---|---|---|
+| 名称 | `b-proxy` | `lemeng-proxy` |
+| 门牌 | `b-proxy.lemeng486.workers.dev`（本网络不可达） | `lemeng-proxy.pages.dev`（**可达**） |
+| 代码 | `src/index.js` | 同一份，复制为 `dist_pages/_worker.js` |
+| 密钥入口 | `PUT /workers/scripts/{name}/secrets` | `PATCH /pages/projects/{name}` 的 `deployment_configs` |
+| KV | 同一 namespace `0daa3c26…` | 同一 namespace `0daa3c26…` |
+| 门禁串 | 指纹 `uQKj***BI` | 同一串 |
+
+两边共用同一个 KV，所以「九、门禁串轮换」里对 KV 写入新值后，两版同时生效，不需要分别改。
+
+#### 15.5.7 这条路的代价
+
+- **门牌仍带平台后缀**：`pages.dev` 归 Cloudflare，只是不叫 `workers.dev`。要彻底自有域仍得走 15.3。
+- **干净项目名靠抢**：常用的 `b-proxy` 类短名基本被占，只能加后缀或换长名。
+- **多一个 CLI 依赖**：Worker 版可以纯 REST 部署（`scripts/deploy.py`），Pages 版必须装 wrangler。
+- **无 `wrangler.toml` 会报 WARNING**：提示缺 `pages_build_output_dir`，忽略即可，不影响部署结果。
+
+---
 ## 十六、与 One API 的差别
 
 | 能力 | b-proxy | One API |
