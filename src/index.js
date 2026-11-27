@@ -175,7 +175,13 @@ export default {
     let rest = path;
     if (rest.startsWith('/v1/')) rest = rest.slice(3); // 去掉 "/v1"，保留 "/chat/..."
     else if (rest === '/v1') rest = '';
-    const target = base + rest + url.search.replace(/([?&])(token|key)=[^&]*/g, '$1').replace(/[?&]$/, '');
+    // 剔除 token/key 查询参数后清洗残留分隔符：?a=1&token=X&b=2 -> ?a=1&b=2
+    const qs = url.search
+      .replace(/([?&])(token|key)=[^&]*/g, '')
+      .replace(/^&/, '?')
+      .replace(/\?&/, '?')
+      .replace(/[?&]+$/, '');
+    const target = base + rest + qs;
 
     // —— 请求头清洗 + 注入 ——
     const headers = new Headers();

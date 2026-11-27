@@ -517,28 +517,45 @@ PATCH /accounts/{aid}/pages/projects/{name}
 
 想拿干净门牌就在建项目前先试名，拿到带后缀的直接 `DELETE` 换下一个。删除项目不会影响同账号下的其它项目。
 
-#### 15.5.4 JSON Direct Upload API 走不通，必须用 wrangler CLI
+#### 15.5.4 纯 REST 直传：能拿到 200，但会部署出空站（已实测否证）
+想省掉装 wrangler，试过手工拼 multipart 打 `POST /accounts/{aid}/pages/projects/{name}/deployments`。踩到的坑按顺序如下：
 
-想省掉装 wrangler（本环境 npm registry 单次约 20 秒），试过纯 REST 直传，**四种变体全败**：
-
-| 请求体 | 结果 |
+| 变量 | 结果 |
 |---|---|
-| 空体 | `400 / code 8000096` |
-| `{"manifest":{"_worker.js":"<sha>"}}` | `400 / 8000096` |
-| `{"manifest":{"/_worker.js":"<sha>"},"branch":"main"}`（带前导斜杠） | `400 / 8000096` |
-| `{"files":{"/_worker.js":"<sha>"}}` | `400 / 8000096` |
-| 以上任一 + `User-Agent: wrangler/3.99.0` | `400 / 8000096` |
+| 完全不传 manifest | `400 / code 8000096`：`A "manifest" field was expected in the request body but was not provided.` |
+| manifest 当普通文件字段传（带 `filename`） | 同上 `400 / 8000096` |
+| manifest 段 `name="manifest"`、不带 `filename`、`Content-Type: application/json`，内容 `{"files":{rel:{"hash":…,"size":N}}}` | **`200 success=True`**，但部署详情里 `files` 回传为 `{"files": ""}` |
+| manifest 键加前导斜杠 `/_worker.js` | 同样 `200`，同样空站 |
 
-错误信息固定为 `A "manifest" field was expected in the request body but was not provided.`，说明这个端点的 manifest 语义未公开且不接受手搓形态；用 Python `urllib` 手拼 multipart 还会在读 chunked 响应时 `TimeoutError`。
+关键教训：**`200 + success=True + latest_stage.status=success` 不代表部署生效。** 实测两次“成功”的部署（`8849aad5`、`dfbbf2d9`）都把 production 别名指到了空静态站，主门牌 `/__ping` 直接变 `404`，`OPTIONS` 也从 `204` 退化成 `405`；`stages` 字段与正常部署完全一致（都是 `queued/initialize/clone_repo/build/deploy(success)`），**光看阶段信息区分不出好坏**。
 
-**结论：Pages 部署只认 wrangler CLI。** 装一次即可（实测 `wrangler@3` → `3.114.17`，`npm i` 约 38 秒 / 59 包）：
+唯一可靠的判别方式是两处：
+1. 部署详情里 `files` 是否为 `{"files": ""}`；
+2. 直接 `curl -o /dev/null -w '%{http_code}' https://<门牌>/__ping` 是否为 `200`。
 
+所以验收口径必须是第 2 条，不能是 API 的 `success` 字段。
+
+**结论：Pages 部署只认 wrangler CLI，不要用 REST 手搓。** 一个已被推翻的推断是“manifest 段必须放在所有文件段之后（对齐 wrangler 的 `FormData.set` 行为）”，这个改法没有跑通验证，不要当作事实。
+装一次即可（实测 `wrangler@3` → `3.114.17`，`npm i` 约 14 秒 / 59 包）：
 ```bash
-mkdir -p .wrangler_cli && cd .wrangler_cli && npm i wrangler@3 --no-audit --no-fund
-# 可执行文件：.wrangler_cli/node_modules/.bin/wrangler
+mkdir -p /root/wrcli && cd /root/wrcli && npm i wrangler@3 --no-audit --no-fund
+# 可执行文件：/root/wrcli/node_modules/.bin/wrangler
 ```
-
 `npx wrangler` 在本网络会卡死（每次都要打 registry），必须用本地安装的绝对路径。
+
+部署命令（凭据从金库文件读，不进 shell 历史、不回显）：
+```bash
+cd /root/b-proxy
+mkdir -p dist_pages && cp src/index.js dist_pages/_worker.js
+CLOUDFLARE_API_TOKEN="$(cat /root/.secrets/cf_token)" \
+CLOUDFLARE_ACCOUNT_ID=25b008689c97d19256f53338d68303eb \
+  /root/wrcli/node_modules/.bin/wrangler pages deploy dist_pages \
+  --project-name=lemeng-proxy --branch=main --commit-dirty=true
+# 然后必验：
+curl -s -o /dev/null -w '%{http_code}\n' https://lemeng-proxy.pages.dev/__ping
+```
+`wrangler.jsonc` 里没有 `pages_build_output_dir` 时会打一条 WARNING，忽略即可，不影响部署结果。
+被空部署顶掉生产别名后，回滚参照是上一次正常部署的预览子域（形如 `https://<旧id>.lemeng-proxy.pages.dev/__ping` 仍返回 200），用它能立刻确认“旧代码还活着、问题在新部署”。
 
 #### 15.5.5 验收结果（`lemeng-proxy.pages.dev` 实测）
 

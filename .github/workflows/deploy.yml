@@ -1,6 +1,9 @@
-name: Deploy b-proxy to Cloudflare Workers
+name: Deploy b-proxy to Cloudflare Pages
 
-# 说明：这条路线需要在 GitHub 仓库 Secrets 里放 CLOUDFLARE_API_TOKEN。
+# 说明：本 workflow 需要两个仓库 Secrets：
+#   CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID
+# 若没有配置，workflow 不会失败，只会打印一条 notice 并跳过部署步骤。
+# 注意：job 级 if 不能引用 secrets（GitHub 禁止），只能用 step 级 env + GITHUB_OUTPUT。
 # 若不想让 GitHub 持有该凭据，请改用 Cloudflare 控制台的 Git 集成
 # （Workers & Pages -> Create -> Connect to Git），凭据由 Cloudflare 自己保管。
 
@@ -31,13 +34,50 @@ jobs:
         with:
           node-version: '20'
 
+      - name: Detect Cloudflare credentials
+        id: cred
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "has=true" >> "$GITHUB_OUTPUT"
+            echo "凭据已就绪，继续部署。"
+          else
+            echo "has=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=跳过部署::仓库未配置 CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID，本次不部署。"
+          fi
+
+      - name: Build Pages artifact
+        if: steps.cred.outputs.has == 'true'
+        run: |
+          mkdir -p dist_pages
+          cp src/index.js dist_pages/_worker.js
+          ls -l dist_pages
+
       - name: Deploy with Wrangler
+        if: steps.cred.outputs.has == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: deploy
+          command: pages deploy dist_pages --project-name=lemeng-proxy --branch=main --commit-dirty=true
         env:
           # UPSTREAM_BASE / UPSTREAM_KEY / GATE_TOKEN / ADMIN_TOKEN
-          # 用 `npx wrangler secret put NAME` 一次写好即长期有效，不要放进仓库
+          # 走 Pages 的 deployment_configs（PATCH /pages/projects/{name}），
+          # 不要放进仓库，也不要用 wrangler secret put（那是 Workers 的端点）。
           NODE_OPTIONS: '--max-old-space-size=1024'
+
+      - name: Verify /__ping returns 200
+        if: steps.cred.outputs.has == 'true'
+        run: |
+          for i in 1 2 3 4 5; do
+            code=$(curl -s -o /tmp/ping -w '%{http_code}' -m 20 https://lemeng-proxy.pages.dev/__ping || true)
+            echo "try $i -> HTTP $code"
+            if [ "$code" = "200" ]; then
+              cat /tmp/ping; echo; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error title=部署未生效::/__ping 连续 5 次非 200。Pages 返回 success=True 也可能是空部署，务必以本步结果为准。"
+          exit 1
