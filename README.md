@@ -671,7 +671,7 @@ DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 wo
 
 ---
 
-## 十六、浏览器配置台：自己填上游，不改代码
+## 十六、配置台「转移站」：多标签管理后台 + 多密钥
 
 部署上线后，打开门牌加 `/__setup`：
 
@@ -679,49 +679,123 @@ DNS 直接解析到 `172.66.45.28`，**不需要 `--resolve`**，这是相对 wo
 https://lemeng-proxy.pages.dev/__setup
 ```
 
-页面分两步，先后顺序不能颠倒（第二步需要第一步的口令）：
+页面是四个标签页（概览 / 上游密钥 / 门禁与管理 / 使用说明），顶部一个「管理口令」输入框，输对即解锁全部写操作；口令存在浏览器 `sessionStorage`，关标签页即清。
 
-| 步骤 | 填什么 | 说明 |
+### 16.1 四个标签页各干什么
+
+| 标签 | 内容 |
+|---|---|
+| 概览 | 当前生效的 base / 模型 / 门禁串指纹 / 密钥来源 / 密钥槽数量 / 默认槽；一键「探活」打上游 `/models` 报耗时 |
+| 上游密钥 | 密钥槽列表（名称、上游地址、模型、两枚指纹、启用状态）；新建 / 改名 / 切默认 / 停用 / 删除 |
+| 门禁与管理 | 全局门禁串、管理口令的修改入口 |
+| 使用说明 | 给朋友的接入说明（含 `?token=` 与 `Authorization` 两种写法） |
+
+### 16.2 密钥槽：一条记录 = 一个人 + 一把上游密钥 + 一个专属门禁串
+
+```
+朋友客户端  ──专属门禁串──▶  转移站  ──该槽密钥──▶  A 站上游
+```
+
+密钥槽的字段：
+
+| 字段 | 含义 | 约束 |
 |---|---|---|
-| 第 1 步 · 验明身份 | `ADMIN_TOKEN` | 首次用部署时设置的那个；只存在浏览器 `sessionStorage`，关标签页即清 |
-| 第 2 步 · 填写上游 | `UPSTREAM_BASE` / `UPSTREAM_KEY` / `MODEL_ID` / `GATE_TOKEN` | 密钥与门禁串**留空＝不改** |
+| `id` | 系统生成，`k_` 前缀 | 不可改 |
+| `name` | 备注名，用来认人 | ≤ 40 字 |
+| `base` | 这条线路的上游地址 | 留空＝用全局 base；须 `http(s)://` 且非本机 |
+| `key` | 这条线路的上游密钥 | ≥ 8 位、不含空白 |
+| `model` | 覆盖默认模型 | 留空＝用全局 model，≤ 128 字 |
+| `gate` | 专属门禁串，发给这个人 | ≥ 16 位、不含空白、不得与全局串或其他槽重复 |
+| `enabled` | 停用后该串立即 401 | 布尔 |
 
-点「保存」之后发生的四件事：
+路由规则只有三条，按顺序判断：
 
-1. 值写进 KV（`GATE_KV`）：`cfg.upstream_base`、`cfg.upstream_key`、`cfg.model_id`、`cfg.admin_token`、`gate_token`
-2. **立即生效，不需要重新部署**——`effectiveConfig()` 每次请求先读 KV，KV 有值就压过环境变量
-3. 响应里不带任何明文，只回指纹（首 4 位 + `***` + 末 2 位）
-4. 页面自动回读一次，把当前**实际生效**的配置摊开给你看
+1. 请求带的 token 命中某个**启用中**的槽的 `gate` → 用该槽的 base / key / model
+2. 没命中 → 取 KV 里 `cfg.default_key_id` 指向的槽，用它
+3. 再没有 → 回落到全局配置（KV 的 `cfg.upstream_base` / `cfg.upstream_key`，KV 为空则用环境变量）
 
-### 16.1 页面里可以顺手改的三件事
+全局门禁串（`gate_token`）始终有效，走的是第 3 条。**每条专属串只对应它自己那条线路**，不会串到别人的槽上。
 
-| 想改 | 怎么填 | 结果 |
+第一个建成的槽自动成为默认槽；默认槽被删掉后默认位清空，下次命中不了任何槽的请求就走全局配置。
+
+上限 20 条（`MAX_KEYS`），够十几个朋友分。
+
+### 16.3 密钥槽 API
+
+| 方法 | 路径 | 作用 |
 |---|---|---|
-| 换上游密钥 | `UPSTREAM_KEY` 填新的 | KV 压过 env，下一个请求就走新密钥 |
-| 换门禁串 | `GATE_TOKEN` 填 ≥16 位 | 朋友的旧串立刻 401，把新串发给他们 |
-| 换管理口令 | `ADMIN_TOKEN` 填 ≥16 位 | 旧口令立刻 403，从此只有你知道 |
+| `GET` | `/__api/keys` | 列出全部槽（只回指纹，不含 key / gate 明文） |
+| `POST` | `/__api/keys` | 新建槽，`{name, key, gate, base?, model?}` |
+| `PUT` | `/__api/keys` | 改槽，`{id, ...}`；`{id, default:true}` 单独切默认 |
+| `DELETE` | `/__api/keys?id=<id>` | 删槽 |
 
-改完管理口令这一步之后，**新口令只存在 KV 里，部署脚本、GitHub 仓库、我这边的记录里都没有**——这是设计目标：交付完成后配置权在你手上。
+四个方法都要 `x-admin: <管理口令>`。
 
-### 16.2 配置 API（不想开页面就直接 curl）
+```bash
+# 新建
+curl -sS -X POST https://lemeng-proxy.pages.dev/__api/keys \
+  -H "x-admin: $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"name":"老王","key":"sk-xxxxxxxxxxxx","gate":"GATE-wang-0123456789"}'
+```
+```bash
+# 切默认
+curl -sS -X PUT https://lemeng-proxy.pages.dev/__api/keys \
+  -H "x-admin: $ADMIN_TOKEN" -H 'content-type: application/json' \
+  -d '{"id":"k_abc123","default":true}'
+```
+```bash
+# 删除
+curl -sS -X DELETE "https://lemeng-proxy.pages.dev/__api/keys?id=k_abc123" -H "x-admin: $ADMIN_TOKEN"
+```
+
+槽相关错误码：
+
+| 错误码 | 触发条件 |
+|---|---|
+| `admin_denied` | 403，没带或带错 `x-admin` |
+| `kv_not_bound` | 400，项目没绑 KV，无处存槽 |
+| `bad_key_id` | 400，缺 `id` 或 `id` 为空 |
+| `key_not_found` | 404，`id` 不存在 |
+| `bad_key_name` | 400，名称 > 40 字 |
+| `bad_upstream_key` | 400，密钥 < 8 位或含空白 |
+| `bad_upstream_base` | 400，base 非 http(s) 或解析不出 host |
+| `self_loop` | 400，base 指向本服务自身 |
+| `bad_model_id` | 400，模型 id > 128 字 |
+| `gate_token_too_short` | 400，专属门禁串 < 16 位或含空白（`min:16`） |
+| `gate_conflict` | 400，与全局门禁串相同，或已被别的槽占用（`hint` 里带占用者名字） |
+| `too_many_keys` | 400，已满 20 条（`max:20`） |
+| `bad_json` | 400，body 不是合法 JSON |
+| `kv_write_failed` | 500，写 KV 时 Cloudflare 报错 |
+
+### 16.4 必须知道的边界（多密钥后暴露面变大，请务必读）
+
+| 事实 | 影响 | 应对 |
+|---|---|---|
+| **上游密钥与专属门禁串全部以明文存进 Cloudflare KV**（`cfg.upstream_keys` 是一个 JSON 数组，每条含 `key` 与 `gate` 原文） | KV 在 CF 侧是静态加密，但**具备账号权限的人在控制台、或用同账号 API Token 就能看到全部明文**，安全级别低于 Workers Secrets。多密钥后一次泄露就是十几把密钥 + 十几个门禁串同时泄露 | 想收紧：留一把主密钥走 `wrangler secret put UPSTREAM_KEY`（不进 KV），槽只给确实需要分线路的人；定期换槽的 `gate` 即可让丢串的人立刻失效 |
+| `/__api/keys` 的 GET 只回指纹（首 4 位 + `***` + 末 2 位） | 页面和接口都看不到明文，但**这不等于明文不存在**，只是不回显 | 别把 KV 的导出结果贴到聊天、issue、日志里 |
+| `/__setup` 页面本身公开可访问 | 页面文本里不含任何口令、密钥、门禁串 | 安全性全部由 `x-admin` 鉴权承担，口令别设短 |
+| 管理口令存 `sessionStorage` | 关标签页即清，不落磁盘 | 每次打开重输一次 |
+| 门禁比较用恒定时算法 | 编辑距离侧信道已抹掉 | 别把 `timingSafeEqual` 改回 `===` |
+| 写操作没有独立审计日志 | 谁改过、谁删了槽无法回溯 | 需要时开 `wrangler tail` 现场看，或自己记改动时间 |
+
+### 16.5 全局配置 API（不想开页面就直接 curl）
 
 | 方法 | 路径 | 头 | 作用 |
 |---|---|---|---|
-| `GET` | `/__api/config` | `x-admin: <ADMIN_TOKEN>` | 读当前配置（已脱敏） |
-| `POST` | `/__api/config` | `x-admin: <ADMIN_TOKEN>` + JSON | 写配置 |
-| `POST` | `/__api/test` | `x-admin: <ADMIN_TOKEN>` | 向上游打一次 `/models`，报耗时与返回样本 |
+| `GET` | `/__api/config` | `x-admin: <ADMIN_TOKEN>` | 读当前全局配置（已脱敏，附带 `keys_count` 与 `default_key_id`） |
+| `POST` | `/__api/config` | `x-admin: <ADMIN_TOKEN>` + JSON | 写全局配置 |
+| `POST` | `/__api/test` | `x-admin: <ADMIN_TOKEN>` | 向上游打一次 `/models`，报耗时与返回样本；body 带 `slot_id` 可指定用哪个槽探活 |
 
 ```bash
 curl -sS -H "x-admin: $ADMIN_TOKEN" https://lemeng-proxy.pages.dev/__api/config | python3 -m json.tool
 ```
-
 ```bash
 curl -sS -X POST https://lemeng-proxy.pages.dev/__api/config \
   -H "x-admin: $ADMIN_TOKEN" -H 'content-type: application/json' \
   -d '{"upstream_base":"https://a.example.com/v1","upstream_key":"sk-xxxx","model_id":"gpt-4o-mini"}'
 ```
 
-### 16.3 写入校验：错一项就整单退回，不会半截生效
+### 16.6 全局配置的写入校验：错一项就整单退回，不会半截生效
 
 | 错误码 | 触发条件 |
 |---|---|
@@ -737,18 +811,6 @@ curl -sS -X POST https://lemeng-proxy.pages.dev/__api/config \
 | `kv_not_bound` | 项目没绑 KV，配置台无法持久化（此时只能改环境变量） |
 
 全部校验通过才开始写，因此不存在「base 写进去了、key 没写」的半截状态。
-
-### 16.4 必须知道的边界
-
-| 事实 | 影响 | 应对 |
-|---|---|---|
-| 上游密钥以明文存进 Cloudflare KV | KV 在 CF 侧是静态加密，但**具备账号权限的人在控制台能看到明文**，级别低于 Workers Secrets | 想更严：key 不走配置台，改用 `wrangler secret put UPSTREAM_KEY`，页面只改 base / model / gate |
-| `/__setup` 页面本身公开可访问 | 任何人打开都是空表单，**页面文本里不含门禁、密钥、口令** | 无需隐藏，安全性全部由 `x-admin` 鉴权承担 |
-| 管理口令存 `sessionStorage` | 关标签页即清，不落磁盘 | 每次打开重输一次 |
-| 门禁比较用恒定时算法 | 编辑距离侧信道已抹掉 | 别把 `timingSafeEqual` 改回 `===` |
-| 配置台的写操作没有独立审计日志 | 谁改过无法回溯 | 自己记一下改动时间，或开 `wrangler tail` 现场看 |
-
----
 
 ## 十七、与 One API 的差别
 

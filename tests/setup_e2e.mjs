@@ -272,6 +272,119 @@ async function main() {
     expect(p.json?.upstream_key_configured === true, '未绑 KV 仍回落到 env 密钥');
   }
 
+  /* 10. 多密钥管理 /__api/keys */
+  say('10 多密钥管理 /__api/keys');
+  {
+    const ADMIN2 = 'ADMIN-new-0123456789abcdef';
+    const GATE2 = 'GATE-rotated-0123456789';
+    const H = { 'x-admin': ADMIN2 };
+    let r = await call(env, '/__api/keys');
+    expect(r.status === 403 && r.json?.error === 'admin_denied', `keys 无 x-admin → 403（${r.status}）`);
+    const envNoKV = { ...env, GATE_KV: undefined };
+    r = await call(envNoKV, '/__api/keys', { headers: { 'x-admin': ADMIN } });
+    expect(r.status === 400 && r.json?.error === 'kv_not_bound', `keys 未绑 KV → 400 kv_not_bound（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'PATCH', headers: H });
+    expect(r.status === 405 && r.json?.error === 'method_not_allowed', `keys PATCH → 405（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: '{bad json' });
+    expect(r.status === 400 && r.json?.error === 'bad_json', `keys 坏 JSON → 400 bad_json（${r.status}）`);
+
+    await kv.put('cfg.upstream_keys', '[]');
+    await kv.put('cfg.default_key_id', '');
+    r = await call(env, '/__api/keys', { headers: H });
+    expect(r.status === 200 && r.json?.ok === true, `keys 空表 → 200（${r.status}）`);
+    expect(r.json?.count === 0, `初始 count=0（${r.json?.count}）`);
+    expect(!r.json?.default_key_id, '初始无默认槽');
+
+    const G1 = 'SLOT-GATE-aaaa1111-xxxx';
+    const G2 = 'SLOT-GATE-bbbb2222-yyyy';
+    const K1 = 'sk-slot-aaaa-1111-abcdefg';
+    const K2 = 'sk-slot-bbbb-2222-abcdefg';
+
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'a', key: 'short', gate: G1 } });
+    expect(r.status === 400 && r.json?.error === 'bad_upstream_key', `上游密钥过短 → 400 bad_upstream_key（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'a', key: K1, base: 'ftp://x.example', gate: G1 } });
+    expect(r.status === 400 && r.json?.error === 'bad_upstream_base', `非 http base → 400 bad_upstream_base（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'a', key: K1, base: BASE, gate: G1 } });
+    expect(r.status === 400 && r.json?.error === 'self_loop', `base 指向自身 → 400 self_loop（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'a', key: K1, gate: 'tooshort' } });
+    expect(r.status === 400 && r.json?.error === 'gate_token_too_short' && r.json?.min === 16, `门禁串不足 16 位 → 400 带 min:16（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'a', key: K1, gate: GATE2 } });
+    expect(r.status === 400 && r.json?.error === 'gate_conflict', `门禁串撞全局 → 400 gate_conflict（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'a', key: K1 } });
+    expect(r.status === 400 && r.json?.error === 'gate_token_too_short', `缺专属门禁串 → 400（${r.status}）`);
+
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: '甲', key: K1, base: upBase, model: 'mock-model-1', gate: G1 } });
+    expect(r.status === 200 && r.json?.ok === true, `建槽 → 200（${r.status}）`);
+    const k1 = r.json?.key;
+    expect(!!k1?.id, '建槽返回 key.id');
+    expect(!r.text.includes(K1), '建槽响应不含上游密钥明文');
+    expect(!r.text.includes(G1), '建槽响应不含门禁串明文');
+    expect(!!k1?.key_fingerprint && !!k1?.gate_fingerprint, '建槽返回两枚指纹');
+    expect(r.json?.count === 1, `建槽后 count=1（${r.json?.count}）`);
+    expect(r.json?.default_key_id === k1.id, '首槽自动成为默认');
+
+    r = await call(env, '/__api/keys', { headers: H });
+    expect(r.json?.count === 1 && r.json?.keys?.length === 1, 'GET 列表 count=1');
+    expect(r.json?.keys?.[0]?.id === k1.id, 'GET 列表含该槽');
+    expect(!r.text.includes(K1) && !r.text.includes(G1), 'GET 列表不含任何明文');
+
+    lastReq = null;
+    let p = await call(env, '/v1/chat/completions', { method: 'POST', headers: { authorization: 'Bearer ' + G1 }, body: { model: 'x', messages: [] } });
+    expect(p.status === 200, `槽命中代理 → 200（${p.status}）`);
+    expect(!!lastReq, '上游收到请求');
+    expect(lastReq && lastReq.headers.authorization === 'Bearer ' + K1, '上游收到该槽密钥（authorization）');
+    expect(lastReq && lastReq.headers['x-api-key'] === K1, '上游收到该槽密钥（x-api-key）');
+
+    r = await call(env, '/__api/keys', { method: 'PUT', headers: H, body: { id: k1.id, name: '甲-改' } });
+    expect(r.status === 200 && r.json?.key?.name === '甲-改', `PUT 改名 → 200（${r.status}）`);
+    expect(r.json?.key?.enabled === true, 'PUT 未传 enabled 时保留原值');
+    r = await call(env, '/__api/keys', { method: 'PUT', headers: H, body: { id: 'nope', name: 'x' } });
+    expect(r.status === 404 && r.json?.error === 'key_not_found', `PUT 不存在 id → 404（${r.status}）`);
+    r = await call(env, '/__api/keys', { method: 'PUT', headers: H, body: { name: 'x' } });
+    expect(r.status === 400 && r.json?.error === 'bad_key_id', `PUT 缺 id → 400（${r.status}）`);
+
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: '乙', key: K2, base: upBase, gate: G2 } });
+    expect(r.json?.count === 2, `第二槽 count=2（${r.json?.count}）`);
+    expect(r.json?.default_key_id === k1.id, '第二槽不抢默认');
+    const k2 = r.json?.key;
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: '丙', key: 'sk-slot-cccc-3333-abcdefg', gate: G2 } });
+    expect(r.status === 400 && r.json?.error === 'gate_conflict', `门禁串与已有槽重复 → 400（${r.status}）`);
+    expect(typeof r.json?.hint === 'string' && r.json.hint.includes('乙'), '重复提示带占用者名称');
+
+    r = await call(env, '/__api/keys', { method: 'PUT', headers: H, body: { id: k2.id, default: true } });
+    expect(r.status === 200 && r.json?.default_key_id === k2.id, 'PUT default:true 切默认');
+    r = await call(env, '/__ping');
+    expect(r.json?.default_key_id === k2.id, `/__ping 反映新默认（${r.json?.default_key_id}）`);
+
+    r = await call(env, '/__api/keys', { method: 'PUT', headers: H, body: { id: k2.id, enabled: false } });
+    expect(r.status === 200 && r.json?.key?.enabled === false, 'PUT enabled:false 生效');
+    p = await call(env, '/v1/chat/completions', { method: 'POST', headers: { authorization: 'Bearer ' + G2 }, body: { model: 'x' } });
+    expect(p.status === 401, `禁用槽的门禁串 → 401（${p.status}）`);
+
+    r = await call(env, '/__api/keys', { method: 'DELETE', headers: H });
+    expect(r.status === 400 && r.json?.error === 'bad_key_id', `DELETE 缺 id → 400（${r.status}）`);
+    r = await call(env, '/__api/keys?id=nope', { method: 'DELETE', headers: H });
+    expect(r.status === 404 && r.json?.error === 'key_not_found', `DELETE 不存在 → 404（${r.status}）`);
+    r = await call(env, '/__api/keys?id=' + encodeURIComponent(k2.id), { method: 'DELETE', headers: H });
+    expect(r.status === 200 && r.json?.count === 1, `DELETE 成功 → count=1（${r.status}）`);
+    r = await call(env, '/__api/keys', { headers: H });
+    expect(!r.json?.default_key_id, '删掉默认槽后 default_key_id 清空');
+    r = await call(env, '/__api/keys?id=' + encodeURIComponent(k1.id), { method: 'DELETE', headers: H });
+    expect(r.status === 200 && r.json?.count === 0, `DELETE 清空 → count=0（${r.status}）`);
+
+    const seed20 = [];
+    for (let i = 0; i < 20; i++) seed20.push({ id: 'seed-' + i, key: 'sk-seed-' + i + '-abcdefg', name: 'seed' + i, enabled: true });
+    await kv.put('cfg.upstream_keys', JSON.stringify(seed20));
+    r = await call(env, '/__api/keys', { method: 'POST', headers: H, body: { name: 'x', key: K1, gate: 'SLOT-GATE-cccc3333-zzzz' } });
+    expect(r.status === 400 && r.json?.error === 'too_many_keys' && r.json?.max === 20, `超上限 → 400 too_many_keys max:20（${r.status}）`);
+    await kv.put('cfg.upstream_keys', '[]');
+    await kv.put('cfg.default_key_id', '');
+
+    await kv.put('cfg.upstream_keys', JSON.stringify([{ id: 'p1', key: K1, gate: 'SLOT-GATE-dddd4444-wwww', enabled: true }]));
+    r = await call(env, '/__ping');
+    expect(r.json?.keys_count === 1, `/__ping keys_count=1（${r.json?.keys_count}）`);
+    await kv.put('cfg.upstream_keys', '[]');
+  }
   say('汇总');
   console.log(`  PASS=${pass}  FAIL=${fail}`);
   return fail === 0 ? 0 : 1;
